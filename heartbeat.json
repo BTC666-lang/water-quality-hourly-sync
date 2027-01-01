@@ -1,6 +1,6 @@
 {
-  "date": "",
-  "checked_at": null,
-  "latest_monitoring": null,
-  "last_successful_sync": null
+  "date": "2027-01-01",
+  "checked_at": "2027-01-01T14:50:50+00:00",
+  "latest_monitoring": "2027-01-01 22:00:00",
+  "last_successful_sync": "2027-01-01T22:43:27+08:00"
 }
