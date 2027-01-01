@@ -1,0 +1,74 @@
+name: Hourly water-quality freshness check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/water-quality-hourly-sync.yml'
+  schedule:
+    - cron: '23 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: water-quality-hourly-sync
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out scheduler state
+        uses: actions/checkout@v4
+
+      - name: Trigger server-side freshness check
+        env:
+          STATUS_URL: https://rqbqciwyuo67m.kimi.site/api/status
+        shell: bash
+        run: |
+          mkdir -p .scheduler
+          curl --fail --silent --show-error --location \
+            --max-time 90 --retry 2 --retry-all-errors --retry-delay 10 \
+            --header 'Cache-Control: no-store' \
+            --header 'User-Agent: WaterQualityHourlySync/1.0' \
+            "$STATUS_URL" --output .scheduler/status.json
+          python - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          status = json.loads(Path('.scheduler/status.json').read_text(encoding='utf-8'))
+          official = status['counts']['official']
+          assert status['auto']['enabled'] is True, 'Automatic synchronization is disabled'
+          assert status['auto']['period'] == 60, 'Synchronization period is not 60 minutes'
+          assert official['latest'], 'No official monitoring timestamp is available'
+          result = {
+              'date': datetime.now(timezone.utc).strftime('%Y-%m-%d'),
+              'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+              'latest_monitoring': official['latest'],
+              'last_successful_sync': status.get('last_sync', {}).get('fetched_at'),
+          }
+          Path('.scheduler/result.json').write_text(
+              json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
+          )
+          print(f"API check passed; latest monitoring: {official['latest']}")
+          PY
+
+      - name: Record one heartbeat per UTC day
+        if: success()
+        shell: bash
+        run: |
+          today=$(date -u +%F)
+          if [ -f heartbeat.json ] && grep -q "\"date\": \"$today\"" heartbeat.json; then
+            echo "Heartbeat already recorded for $today"
+            exit 0
+          fi
+          cp .scheduler/result.json heartbeat.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add heartbeat.json
+          git commit -m "chore: record daily scheduler heartbeat"
+          git push origin main
