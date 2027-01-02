@@ -7,8 +7,8 @@ on:
     paths:
       - '.github/workflows/water-quality-hourly-sync.yml'
   schedule:
-    # Three freshness checks per hour; the server still limits upstream syncs to one per hour.
-    - cron: '7,27,47 * * * *'
+    # Frequent freshness checks compensate for delayed GitHub schedules; upstream sync remains hourly.
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: write
