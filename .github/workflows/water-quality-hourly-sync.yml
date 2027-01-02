@@ -2,13 +2,6 @@ name: Hourly water-quality freshness check
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/water-quality-hourly-sync.yml'
-  schedule:
-    # Frequent freshness checks compensate for delayed GitHub schedules; upstream sync remains hourly.
-    - cron: '*/5 * * * *'
 
 permissions:
   contents: write
