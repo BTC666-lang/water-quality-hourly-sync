@@ -1,0 +1,119 @@
+name: Hourly water-quality synchronization
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/water-quality-hourly-sync-v2.yml'
+  schedule:
+    # New workflow registration; the server limits upstream synchronization to hourly.
+    - cron: '*/10 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: water-quality-hourly-sync
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out scheduler state
+        uses: actions/checkout@v4
+
+      - name: Trigger and await server-side synchronization
+        env:
+          STATUS_URL: https://rqbqciwyuo67m.kimi.site/api/status
+        shell: bash
+        run: |
+          mkdir -p .scheduler
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import time
+          import urllib.request
+
+          status_url = os.environ['STATUS_URL']
+
+          def read_status():
+              for attempt in range(3):
+                  try:
+                      request = urllib.request.Request(
+                          status_url,
+                          headers={
+                              'Accept': 'application/json',
+                              'Cache-Control': 'no-store',
+                              'User-Agent': 'WaterQualityHourlySync/2.0',
+                              'X-Water-Scheduler': '1',
+                          },
+                      )
+                      with urllib.request.urlopen(request, timeout=180) as response:
+                          return json.load(response)
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(10)
+
+          def parse_time(value):
+              return datetime.fromisoformat(value).timestamp() if value else 0
+
+          started = time.monotonic()
+          baseline = read_status()
+          baseline_attempt = baseline.get('sync', {}).get('last_attempt')
+          status = baseline
+          while True:
+              sync = status.get('sync', {})
+              attempt = sync.get('last_attempt')
+              success = status.get('last_sync', {}).get('fetched_at')
+              if sync.get('error'):
+                  raise RuntimeError(f"Synchronization failed: {sync['error']}")
+              if attempt and success and parse_time(success) >= parse_time(attempt) and not sync.get('running'):
+                  break
+              if time.monotonic() - started > 300:
+                  raise TimeoutError(f'Synchronization did not complete: attempt={attempt}, success={success}')
+              time.sleep(5)
+              status = read_status()
+
+          official = status['counts']['official']
+          assert status['auto']['enabled'] is True, 'Automatic synchronization is disabled'
+          assert status['auto']['period'] == 60, 'Synchronization period is not 60 minutes'
+          assert official['latest'], 'No official monitoring timestamp is available'
+          result = {
+              'date': datetime.now(timezone.utc).strftime('%Y-%m-%d'),
+              'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+              'latest_monitoring': official['latest'],
+              'last_attempt': status['sync'].get('last_attempt'),
+              'last_successful_sync': status.get('last_sync', {}).get('fetched_at'),
+              'new_attempt_observed': status['sync'].get('last_attempt') != baseline_attempt,
+              'waited_seconds': round(time.monotonic() - started, 1),
+          }
+          Path('.scheduler/status.json').write_text(
+              json.dumps(status, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
+          )
+          Path('.scheduler/result.json').write_text(
+              json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
+          )
+          print(json.dumps(result, ensure_ascii=False))
+          PY
+
+      - name: Record one heartbeat per UTC day
+        if: success()
+        shell: bash
+        run: |
+          today=$(date -u +%F)
+          if [ -f heartbeat.json ] && grep -q "\"date\": \"$today\"" heartbeat.json; then
+            echo "Heartbeat already recorded for $today"
+            exit 0
+          fi
+          cp .scheduler/result.json heartbeat.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add heartbeat.json
+          git commit -m "chore: record daily scheduler heartbeat"
+          git push origin main
