@@ -7,7 +7,8 @@ on:
     paths:
       - '.github/workflows/water-quality-hourly-sync.yml'
   schedule:
-    - cron: '23 * * * *'
+    # Three freshness checks per hour; the server still limits upstream syncs to one per hour.
+    - cron: '7,27,47 * * * *'
 
 permissions:
   contents: write
@@ -19,28 +20,66 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Check out scheduler state
         uses: actions/checkout@v4
 
-      - name: Trigger server-side freshness check
+      - name: Trigger and await server-side synchronization
         env:
           STATUS_URL: https://rqbqciwyuo67m.kimi.site/api/status
         shell: bash
         run: |
           mkdir -p .scheduler
-          curl --fail --silent --show-error --location \
-            --max-time 90 --retry 2 --retry-all-errors --retry-delay 10 \
-            --header 'Cache-Control: no-store' \
-            --header 'User-Agent: WaterQualityHourlySync/1.0' \
-            "$STATUS_URL" --output .scheduler/status.json
           python - <<'PY'
           import json
+          import os
           from datetime import datetime, timezone
           from pathlib import Path
+          import time
+          import urllib.request
 
-          status = json.loads(Path('.scheduler/status.json').read_text(encoding='utf-8'))
+          status_url = os.environ['STATUS_URL']
+
+          def read_status():
+              for attempt in range(3):
+                  try:
+                      request = urllib.request.Request(
+                          status_url,
+                          headers={
+                              'Accept': 'application/json',
+                              'Cache-Control': 'no-store',
+                              'User-Agent': 'WaterQualityHourlySync/2.0',
+                              'X-Water-Scheduler': '1',
+                          },
+                      )
+                      with urllib.request.urlopen(request, timeout=180) as response:
+                          return json.load(response)
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(10)
+
+          def parse_time(value):
+              return datetime.fromisoformat(value).timestamp() if value else 0
+
+          started = time.monotonic()
+          baseline = read_status()
+          baseline_attempt = baseline.get('sync', {}).get('last_attempt')
+          status = baseline
+          while True:
+              sync = status.get('sync', {})
+              attempt = sync.get('last_attempt')
+              success = status.get('last_sync', {}).get('fetched_at')
+              if sync.get('error'):
+                  raise RuntimeError(f"Synchronization failed: {sync['error']}")
+              if attempt and success and parse_time(success) >= parse_time(attempt) and not sync.get('running'):
+                  break
+              if time.monotonic() - started > 300:
+                  raise TimeoutError(f'Synchronization did not complete: attempt={attempt}, success={success}')
+              time.sleep(5)
+              status = read_status()
+
           official = status['counts']['official']
           assert status['auto']['enabled'] is True, 'Automatic synchronization is disabled'
           assert status['auto']['period'] == 60, 'Synchronization period is not 60 minutes'
@@ -49,12 +88,18 @@ jobs:
               'date': datetime.now(timezone.utc).strftime('%Y-%m-%d'),
               'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
               'latest_monitoring': official['latest'],
+              'last_attempt': status['sync'].get('last_attempt'),
               'last_successful_sync': status.get('last_sync', {}).get('fetched_at'),
+              'new_attempt_observed': status['sync'].get('last_attempt') != baseline_attempt,
+              'waited_seconds': round(time.monotonic() - started, 1),
           }
+          Path('.scheduler/status.json').write_text(
+              json.dumps(status, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
+          )
           Path('.scheduler/result.json').write_text(
               json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
           )
-          print(f"API check passed; latest monitoring: {official['latest']}")
+          print(json.dumps(result, ensure_ascii=False))
           PY
 
       - name: Record one heartbeat per UTC day
